@@ -53,29 +53,53 @@ impl ExprSynopsis {
     /// The synopsis of a constant, which is both the minimum and the maximum.
     /// A literal produces one value per input row, so a non-NULL constant has
     /// one distinct value, or none on an empty input, and a NULL constant has
-    /// no distinct value and `num_rows` NULLs.
+    /// no distinct value and `num_rows` NULLs. The sum is the value times
+    /// `num_rows`, and the byte size is the width of a primitive type times
+    /// `num_rows`. A NULL constant occupies no bytes.
     pub fn literal(value: ScalarValue, num_rows: Precision<usize>) -> Self {
         let data_type = value.data_type();
-        let (distinct_count, null_count) = if value.is_null() {
+        let column = if value.is_null() {
             let null_count = match num_rows {
                 Precision::Exact(n) => Precision::Exact(n),
                 _ => Precision::Absent,
             };
-            (Precision::Exact(0), null_count)
+            ColumnStatistics {
+                null_count,
+                max_value: Precision::Exact(value.clone()),
+                min_value: Precision::Exact(value.clone()),
+                sum_value: Precision::Exact(value),
+                distinct_count: Precision::Exact(0),
+                byte_size: Precision::Exact(0),
+            }
         } else {
             let distinct_count = match num_rows {
                 Precision::Exact(0) | Precision::Inexact(0) => num_rows,
                 Precision::Exact(_) => Precision::Exact(1),
                 Precision::Inexact(_) | Precision::Absent => Precision::Inexact(1),
             };
-            (distinct_count, Precision::Exact(0))
-        };
-        let column = ColumnStatistics {
-            null_count,
-            max_value: Precision::Exact(value.clone()),
-            min_value: Precision::Exact(value),
-            distinct_count,
-            ..ColumnStatistics::new_unknown()
+            let byte_size = data_type
+                .primitive_width()
+                .map_or(Precision::Absent, |width| {
+                    num_rows.multiply(&Precision::Exact(width))
+                });
+            let widened_sum = Precision::Exact(value.clone()).cast_to_sum_type();
+            let sum_value = widened_sum
+                .get_value()
+                .and_then(|sum| {
+                    Precision::<ScalarValue>::from(num_rows)
+                        .cast_to(&sum.data_type())
+                        .ok()
+                })
+                .map(|row_count| widened_sum.multiply(&row_count))
+                .unwrap_or(Precision::Absent);
+            ColumnStatistics {
+                null_count: Precision::Exact(0),
+                max_value: Precision::Exact(value.clone()),
+                min_value: Precision::Exact(value),
+                sum_value,
+                distinct_count,
+                byte_size,
+            }
         };
         Self {
             column,

@@ -561,9 +561,9 @@ query TT
 EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM small) SELECT k + 1 FROM c
 ----
 physical_plan
-01)MaterializedCteExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]:)]]
+01)MaterializedCteExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]: Null=Exact(0))]]
 02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Null=Exact(0))]]
-03)--ProjectionExec: expr=[k@0 + 1 as c.k + Int64(1)], statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]:)]]
+03)--ProjectionExec: expr=[k@0 + 1 as c.k + Int64(1)], statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]: Null=Exact(0))]]
 04)----MaterializedCteScanExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Null=Exact(0))]]
 
 # The scan also has the column statistics of the body. The filter of the body
