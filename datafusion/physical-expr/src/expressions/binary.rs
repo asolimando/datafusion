@@ -642,6 +642,41 @@ impl PhysicalExpr for BinaryExpr {
                     ..ExprSynopsis::unknown(output_type)
                 })
             }
+            // Multiplying by a non-zero constant is injective on the real
+            // numbers, and is NULL exactly where the other operand is. The count
+            // is never `Exact`: wrapping integer multiplication by an even
+            // constant can map two distinct operands onto one result (in `u8`,
+            // `1 * 2` and `129 * 2` are both 2), and floating point
+            // multiplication rounds. A NULL constant makes every result NULL.
+            Operator::Multiply => {
+                let output_type = self.data_type(input_schema).ok()?;
+                let (constant, other) =
+                    match (constant_value(left), constant_value(right)) {
+                        (Some(constant), _) => (constant, right),
+                        (_, Some(constant)) => (constant, left),
+                        _ => return None,
+                    };
+                if constant.is_null() {
+                    let null = ScalarValue::try_from(&output_type).ok()?;
+                    return Some(ExprSynopsis::literal(
+                        null,
+                        args.input_stats().num_rows,
+                    ));
+                }
+                let zero = ScalarValue::new_zero(&constant.data_type()).ok()?;
+                if *constant == zero {
+                    return None;
+                }
+                let column = ColumnStatistics {
+                    distinct_count: other.column.distinct_count.to_inexact(),
+                    null_count: other.column.null_count,
+                    ..ColumnStatistics::new_unknown()
+                };
+                Some(ExprSynopsis {
+                    column,
+                    ..ExprSynopsis::unknown(output_type)
+                })
+            }
             _ => None,
         }
     }

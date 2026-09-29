@@ -1155,4 +1155,31 @@ mod tests {
             "the built-in Plus rule does not carry the extension forward"
         );
     }
+
+    // Multiplying by a non-zero constant carries the other operand's distinct
+    // count over as `Inexact`. A NULL constant makes every result NULL. A zero
+    // constant maps every value onto zero, so no distinct count rule applies.
+    #[test]
+    fn multiply_by_constant_ndv_rule() {
+        let (stats, schema) = one_col_stats(9, DataType::Int64);
+        let ctx = SynopsisContext::new(&stats, &schema);
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("col0", 0));
+        let distinct_count = |constant: ScalarValue| {
+            let mul: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::clone(&a),
+                Operator::Multiply,
+                lit(constant),
+            ));
+            ctx.compute(&mul).map(|s| s.column.distinct_count)
+        };
+        assert_eq!(
+            distinct_count(ScalarValue::Int64(Some(2))),
+            Some(Precision::Inexact(9))
+        );
+        assert_eq!(
+            distinct_count(ScalarValue::Int64(None)),
+            Some(Precision::Exact(0))
+        );
+        assert_eq!(distinct_count(ScalarValue::Int64(Some(0))), None);
+    }
 }
