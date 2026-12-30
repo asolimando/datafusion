@@ -26,12 +26,14 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema};
+use datafusion_common::extensions::Extensions;
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::synopsis::{ExprSynopsis, SynopsisArgs};
 
+use crate::expressions::Column;
 use crate::projection::bounds_statistics;
 use crate::utils::range_distinct_count;
 
@@ -55,7 +57,11 @@ pub enum SynopsisResult {
 ///
 /// A provider receives the [`SynopsisContext`], so it can compute
 /// sub-expressions through the whole chain, including the other providers,
-/// in the same way as the built-in rules.
+/// in the same way as the built-in rules. The context adds no extensions to a
+/// provider's answer, except on a `Column` (see
+/// [`SynopsisContext::with_extensions`]): the provider decides them, and can
+/// read the input's through [`SynopsisContext::get_extension`] and
+/// [`SynopsisContext::get_column_extension`].
 pub trait SynopsisProvider: Debug + Send + Sync {
     /// Returns the synopsis of `expr`, or [`SynopsisResult::Delegate`] to
     /// leave `expr` to the next provider and then to the built-in rules.
@@ -125,6 +131,11 @@ pub struct SynopsisContext<'a> {
     args: SynopsisArgs<'a>,
     registry: &'a SynopsisRegistry,
     cache: RefCell<HashMap<Arc<dyn PhysicalExpr>, CacheEntry>>,
+    /// The input's node-level extensions, when the caller supplies them.
+    node_extensions: Option<&'a Extensions>,
+    /// The input's per-column extensions, keyed by column index, when the
+    /// caller supplies them.
+    column_extensions: Option<&'a HashMap<usize, Extensions>>,
 }
 
 impl<'a> SynopsisContext<'a> {
@@ -145,7 +156,40 @@ impl<'a> SynopsisContext<'a> {
             args: SynopsisArgs::new(input_stats, input_schema),
             registry,
             cache: RefCell::new(HashMap::new()),
+            node_extensions: None,
+            column_extensions: None,
         }
+    }
+
+    /// Attaches the input's node-level and per-column extensions, so a
+    /// provider can read metadata the input carries beyond plain
+    /// [`Statistics`] (for example, cross-column correlation). The synopsis
+    /// of a `Column` also carries the per-column extensions for its index.
+    pub fn with_extensions(
+        mut self,
+        node: &'a Extensions,
+        columns: &'a HashMap<usize, Extensions>,
+    ) -> Self {
+        self.node_extensions = Some(node);
+        self.column_extensions = Some(columns);
+        self
+    }
+
+    /// Gets a reference to a node-level extension of the input, if the
+    /// context was built with [`Self::with_extensions`] and the input
+    /// carries one of type `T`.
+    pub fn get_extension<T: 'static + Send + Sync>(&self) -> Option<&T> {
+        self.node_extensions?.get::<T>()
+    }
+
+    /// Gets a reference to an extension of type `T` that the input carries
+    /// for the column at `index`, if the context was built with
+    /// [`Self::with_extensions`].
+    pub fn get_column_extension<T: 'static + Send + Sync>(
+        &self,
+        index: usize,
+    ) -> Option<&T> {
+        self.column_extensions?.get(&index)?.get::<T>()
     }
 
     /// The arguments every expression in this walk is computed against, the
@@ -185,6 +229,7 @@ impl<'a> SynopsisContext<'a> {
         }
         if let Some(synopsis) = result.as_mut() {
             self.fill_missing_distinct_count(synopsis);
+            self.attach_column_extensions(expr, synopsis);
         }
 
         self.cache
@@ -252,6 +297,26 @@ impl<'a> SynopsisContext<'a> {
             return synopsis;
         }
         self.merge_evaluated_range(expr, &child_synopses, data_type, synopsis)
+    }
+
+    /// Merges in the per-column extensions that the input carries, for a
+    /// `Column` whose index has an entry. A built-in rule above a `Column`
+    /// cannot carry an opaque extension forward, so this is the only place
+    /// where a per-column extension enters a synopsis without a provider.
+    fn attach_column_extensions(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        synopsis: &mut ExprSynopsis,
+    ) {
+        let Some(column_extensions) = self.column_extensions else {
+            return;
+        };
+        let Some(column) = expr.downcast_ref::<Column>() else {
+            return;
+        };
+        if let Some(extensions) = column_extensions.get(&column.index()) {
+            synopsis.extensions.merge(extensions);
+        }
     }
 
     /// Bounds the distinct count by the number of values in the range, or in
@@ -1056,6 +1121,38 @@ mod tests {
         assert!(
             !cast_synopsis.has_extension::<MiniSketch>(),
             "the extension does not survive the built-in cast rule"
+        );
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct ColumnSketch(u64);
+
+    // A `Column` picks up the per-column extensions that the input carries
+    // for its index, with no provider involved, but an expression above it
+    // does not.
+    #[test]
+    fn column_carries_its_per_column_extensions() {
+        let (stats, schema) = one_col_stats(10, DataType::Float64);
+        let node_extensions = Extensions::new();
+        let mut col0_extensions = Extensions::new();
+        col0_extensions.insert(ColumnSketch(42));
+        let column_extensions = HashMap::from([(0, col0_extensions)]);
+        let ctx = SynopsisContext::new(&stats, &schema)
+            .with_extensions(&node_extensions, &column_extensions);
+
+        let x: Arc<dyn PhysicalExpr> = Arc::new(Column::new("col0", 0));
+        let synopsis = ctx.compute(&x).expect("Column has a synopsis");
+        assert_eq!(
+            synopsis.get_extension::<ColumnSketch>(),
+            Some(&ColumnSketch(42))
+        );
+
+        let plus_one: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(x, Operator::Plus, lit(1.0_f64)));
+        let plus_one_synopsis = ctx.compute(&plus_one).expect("Plus has a synopsis");
+        assert!(
+            !plus_one_synopsis.has_extension::<ColumnSketch>(),
+            "the built-in Plus rule does not carry the extension forward"
         );
     }
 }

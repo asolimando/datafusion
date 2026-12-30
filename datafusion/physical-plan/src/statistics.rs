@@ -16,13 +16,14 @@ use crate::operator_statistics::{
 use crate::projection::ProjectionExec;
 use crate::repartition::RepartitionExec;
 use crate::sorts::sort::SortExec;
+use arrow::datatypes::Schema;
 use datafusion_common::extensions::Extensions;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     Result, Statistics, assert_eq_or_internal_err, assert_or_internal_err, internal_err,
 };
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::synopsis_registry::SynopsisRegistry;
+use datafusion_physical_expr::synopsis_registry::{SynopsisContext, SynopsisRegistry};
 use log::debug;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -88,6 +89,8 @@ struct WalkScoped {
 pub struct StatisticsArgs {
     partition: Option<usize>,
     walk: WalkScoped,
+    /// The extensions of the node's single input, when it has any.
+    input_extensions: Option<Arc<NodeExtensions>>,
 }
 
 impl StatisticsArgs {
@@ -142,6 +145,27 @@ impl StatisticsArgs {
         Self {
             partition,
             walk: self.walk.clone(),
+            input_extensions: None,
+        }
+    }
+
+    /// A [`SynopsisContext`] over the node's input, with the walk's synopsis
+    /// registry and the input's extensions.
+    pub fn synopsis_context<'a>(
+        &'a self,
+        input_stats: &'a Statistics,
+        input_schema: &'a Schema,
+    ) -> SynopsisContext<'a> {
+        let ctx = SynopsisContext::new_with_registry(
+            input_stats,
+            input_schema,
+            self.synopsis_registry(),
+        );
+        match &self.input_extensions {
+            Some(extensions) => {
+                ctx.with_extensions(&extensions.node, &extensions.columns)
+            }
+            None => ctx,
         }
     }
 }
@@ -543,11 +567,25 @@ impl StatisticsContext {
                     self.validate_child_requests(plan, &children, &requests)?;
                     let child_statistics =
                         self.resolve_children(plan, &children, &requests, args)?;
+                    let input_extensions =
+                        self.single_input_extensions(&children, &requests);
+                    let with_input_extensions;
+                    let args = match &input_extensions {
+                        Some(extensions) => {
+                            with_input_extensions = StatisticsArgs {
+                                input_extensions: Some(Arc::clone(extensions)),
+                                ..args.clone()
+                            };
+                            &with_input_extensions
+                        }
+                        None => args,
+                    };
                     let statistics =
                         plan.statistics_from_inputs(&child_statistics, args)?;
                     validate_column_statistics(plan, &statistics, None)?;
-                    let extensions = self
-                        .forward_column_extensions(plan, &children, &requests, partition);
+                    let extensions = input_extensions.and_then(|input| {
+                        Self::forward_column_extensions(plan, &input.columns, partition)
+                    });
                     if let (Some(owner), Some(extensions)) = (retained_plan, &extensions)
                     {
                         self.store_extensions(owner, partition, extensions.clone());
@@ -696,19 +734,12 @@ impl StatisticsContext {
         Ok(None)
     }
 
-    /// Carries the child's column extensions through a built-in operator that
-    /// moves values without changing them or the rows: a projection keeps them
-    /// on each output column that is an input column, and a repartition (for
-    /// the whole output), coalesce or sort without a limit keeps them on the
-    /// same column. Any other built-in operator drops them, since an extension
-    /// of unknown type need not stay valid when rows change.
-    fn forward_column_extensions(
+    /// The extensions cached for a node's single child, if any.
+    fn single_input_extensions(
         &self,
-        plan: &dyn ExecutionPlan,
         children: &[&Arc<dyn ExecutionPlan>],
         requests: &[ChildStats],
-        partition: Option<usize>,
-    ) -> Option<NodeExtensions> {
+    ) -> Option<Arc<NodeExtensions>> {
         // Only providers create extensions, so with an empty registry the
         // extension cache is never touched.
         if self.registry.providers().is_empty() {
@@ -717,9 +748,21 @@ impl StatisticsContext {
         let ([child], [ChildStats::At(child_partition)]) = (children, requests) else {
             return None;
         };
-        let child_columns = self
-            .cached_extensions(child.as_ref(), *child_partition)?
-            .columns;
+        self.cached_extensions(child.as_ref(), *child_partition)
+            .map(Arc::new)
+    }
+
+    /// Carries the child's column extensions through a built-in operator that
+    /// moves values without changing them or the rows: a projection keeps them
+    /// on each output column that is an input column, and a repartition (for
+    /// the whole output), coalesce or sort without a limit keeps them on the
+    /// same column. Any other built-in operator drops them, since an extension
+    /// of unknown type need not stay valid when rows change.
+    fn forward_column_extensions(
+        plan: &dyn ExecutionPlan,
+        child_columns: &HashMap<usize, Extensions>,
+        partition: Option<usize>,
+    ) -> Option<NodeExtensions> {
         let columns: HashMap<usize, Extensions> =
             if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
                 projection
@@ -738,7 +781,7 @@ impl StatisticsContext {
                     || (partition.is_none()
                         && plan.downcast_ref::<RepartitionExec>().is_some()))
             {
-                child_columns
+                child_columns.clone()
             } else {
                 return None;
             };
@@ -892,12 +935,15 @@ fn validate_column_extensions(
 mod tests {
     use super::*;
     use crate::filter::FilterExec;
-    use crate::operator_statistics::StatisticsProvider;
+    use crate::operator_statistics::{
+        ExprSynopsis, StatisticsProvider, SynopsisProvider, SynopsisResult,
+    };
     use crate::test::exec::StatisticsExec;
     use crate::union::UnionExec;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{ColumnStatistics, stats::Precision};
     use datafusion_expr::Operator;
+    use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{BinaryExpr, col, lit};
 
     /// Overall-only provider: sets a fixed row count for any node.
@@ -1415,6 +1461,87 @@ mod tests {
                 .contains("attached an extension to column 1"),
             "{err}"
         );
+    }
+
+    #[derive(Debug)]
+    struct Marker;
+
+    /// Sets the row count of a leaf to 1000 and attaches a node-level `Marker`.
+    #[derive(Debug)]
+    struct MarkLeaf;
+    impl StatisticsProvider for MarkLeaf {
+        fn compute_statistics(
+            &self,
+            plan: &dyn ExecutionPlan,
+            child_stats: &[ExtendedStatistics],
+        ) -> Result<StatisticsResult> {
+            if !child_stats.is_empty() {
+                return Ok(StatisticsResult::Delegate);
+            }
+            let mut stats = Statistics::new_unknown(&plan.schema());
+            stats.num_rows = Precision::Exact(1000);
+            let mut extended = ExtendedStatistics::new(stats);
+            extended.set_extension(Marker);
+            Ok(StatisticsResult::Computed(extended))
+        }
+    }
+
+    /// Answers a computed expression with 42 distinct values when the input
+    /// carries a `Marker`.
+    #[derive(Debug)]
+    struct NdvWhenMarked;
+    impl SynopsisProvider for NdvWhenMarked {
+        fn compute_synopsis(
+            &self,
+            expr: &Arc<dyn PhysicalExpr>,
+            ctx: &SynopsisContext,
+        ) -> SynopsisResult {
+            if expr.downcast_ref::<Column>().is_some()
+                || ctx.get_extension::<Marker>().is_none()
+            {
+                return SynopsisResult::Delegate;
+            }
+            SynopsisResult::Computed(ExprSynopsis::from_column(
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(42),
+                    ..ColumnStatistics::new_unknown()
+                },
+                DataType::Int32,
+            ))
+        }
+    }
+
+    // A built-in `ProjectionExec` passes its input's extensions to the
+    // synopsis providers, so one that reads the leaf's `Marker` sets the
+    // distinct count of a computed column.
+    #[test]
+    fn an_operator_passes_its_input_extensions_to_synopsis_providers() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&schema),
+            schema.clone(),
+        ));
+        let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![(
+                Arc::new(BinaryExpr::new(
+                    col("a", &schema)?,
+                    Operator::Plus,
+                    lit(1i32),
+                )) as Arc<dyn PhysicalExpr>,
+                "c".to_string(),
+            )],
+            leaf,
+        )?);
+        let ctx = ctx_with(Arc::new(MarkLeaf)).with_synopsis_registry(
+            SynopsisRegistry::with_providers(vec![Arc::new(NdvWhenMarked)]),
+        );
+
+        let stats = ctx.compute(projection.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Inexact(42)
+        );
+        Ok(())
     }
 
     #[test]
