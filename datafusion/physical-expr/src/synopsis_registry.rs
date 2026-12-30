@@ -988,4 +988,74 @@ mod tests {
             "a range larger than the row count says nothing new"
         );
     }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct MiniSketch(Vec<i32>);
+
+    /// Attaches a sketch to column `x`, as a catalog that stores sketches
+    /// would.
+    #[derive(Debug)]
+    struct AttachSketch;
+    impl SynopsisProvider for AttachSketch {
+        fn compute_synopsis(
+            &self,
+            expr: &Arc<dyn PhysicalExpr>,
+            _ctx: &SynopsisContext,
+        ) -> SynopsisResult {
+            let Some(col) = expr.downcast_ref::<Column>() else {
+                return SynopsisResult::Delegate;
+            };
+            if col.name() != "x" {
+                return SynopsisResult::Delegate;
+            }
+            let mut synopsis = ExprSynopsis::from_column(
+                ColumnStatistics {
+                    distinct_count: Precision::Exact(5),
+                    ..ColumnStatistics::new_unknown()
+                },
+                DataType::Int32,
+            );
+            synopsis.set_extension(MiniSketch(vec![1, 2, 3]));
+            SynopsisResult::Computed(synopsis)
+        }
+    }
+
+    // An extension that a provider attaches to a column stays on that
+    // column's synopsis. A widening `CastExpr` above it carries the distinct
+    // count through but not the extension, because a built-in rule cannot
+    // transform an opaque sketch.
+    #[test]
+    fn extensions_ride_along_column_and_do_not_survive_cast() {
+        let stats = Statistics {
+            num_rows: Precision::Exact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics::new_unknown()],
+        };
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let registry = SynopsisRegistry::with_providers(vec![Arc::new(AttachSketch)]);
+        let ctx = SynopsisContext::new_with_registry(&stats, &schema, &registry);
+
+        let x: Arc<dyn PhysicalExpr> = Arc::new(Column::new("x", 0));
+        let synopsis = ctx.compute(&x).expect("synopsis for x");
+        assert_eq!(
+            synopsis.get_extension::<MiniSketch>(),
+            Some(&MiniSketch(vec![1, 2, 3])),
+            "the sketch stays on the column synopsis"
+        );
+
+        let cast_x: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(x, DataType::Int64, None));
+        let cast_synopsis = ctx
+            .compute(&cast_x)
+            .expect("a widening cast has a rule, so a synopsis exists");
+        assert_eq!(
+            cast_synopsis.column.distinct_count,
+            Precision::Exact(5),
+            "the widening cast carries the distinct count through"
+        );
+        assert!(
+            !cast_synopsis.has_extension::<MiniSketch>(),
+            "the extension does not survive the built-in cast rule"
+        );
+    }
 }

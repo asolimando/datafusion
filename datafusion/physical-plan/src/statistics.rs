@@ -8,15 +8,20 @@
 //! [`ExecutionPlan::statistics_from_inputs`].
 
 use crate::ExecutionPlan;
+use crate::coalesce_partitions::CoalescePartitionsExec;
 use crate::displayable;
 use crate::operator_statistics::{
     ExtendedStatistics, StatisticsProvider, StatisticsRegistry, StatisticsResult,
 };
+use crate::projection::ProjectionExec;
+use crate::repartition::RepartitionExec;
+use crate::sorts::sort::SortExec;
 use datafusion_common::extensions::Extensions;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     Result, Statistics, assert_eq_or_internal_err, assert_or_internal_err, internal_err,
 };
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::synopsis_registry::SynopsisRegistry;
 use log::debug;
 use parking_lot::Mutex;
@@ -41,8 +46,8 @@ fn cache_key(plan: &dyn ExecutionPlan, partition: Option<usize>) -> CacheKey {
 ///
 /// Core statistics and provider extensions are cached separately: the
 /// `statistics` map is the hot path (populated on every walk); the `extensions`
-/// map is populated only when a provider returns non-empty extensions, so a walk
-/// with no providers never touches it.
+/// map is populated only when a node has non-empty node-level or column-level
+/// extensions, so a walk with no providers never touches it.
 #[derive(Debug)]
 struct CacheEntry<T> {
     _plan: Arc<dyn ExecutionPlan>,
@@ -52,7 +57,21 @@ struct CacheEntry<T> {
 #[derive(Debug, Default)]
 struct StatsCache {
     statistics: HashMap<CacheKey, CacheEntry<Arc<Statistics>>>,
-    extensions: HashMap<CacheKey, CacheEntry<Extensions>>,
+    extensions: HashMap<CacheKey, CacheEntry<NodeExtensions>>,
+}
+
+/// A node's node-level and column-level extensions, cached and returned
+/// together since they are always produced and consumed as a pair.
+#[derive(Debug, Default, Clone)]
+struct NodeExtensions {
+    node: Extensions,
+    columns: HashMap<usize, Extensions>,
+}
+
+impl NodeExtensions {
+    fn is_empty(&self) -> bool {
+        self.node.is_empty() && self.columns.is_empty()
+    }
 }
 
 /// Fields of [`StatisticsArgs`] that every node in a walk inherits, unlike
@@ -193,11 +212,14 @@ pub enum ChildStats {
 /// [`ExecutionPlan::statistics_from_inputs`]. An empty registry is the built-in
 /// computation.
 ///
-/// The walk carries [`ExtendedStatistics`]. A node has extensions only if a
-/// provider `Computed` them for it; a node that falls back to the built-in
-/// [`ExecutionPlan::statistics_from_inputs`] has none. So extensions propagate
-/// upward only through an unbroken chain of provider-handled nodes: a single
-/// built-in node yields no extensions and hides those of everything beneath it.
+/// The walk carries [`ExtendedStatistics`], which holds both node-level
+/// extensions and column-level extensions keyed by output column index. A node
+/// has extensions only if a provider `Computed` them for it, with one
+/// exception: a built-in node that moves values without changing them or the
+/// rows (a projection, a coalesce, a sort or a repartition without a limit)
+/// carries its child's column extensions to the output columns that hold the
+/// same values. Any other built-in node yields no extensions and hides those of
+/// everything beneath it.
 /// [`Self::compute_extended`] observes extensions; [`Self::compute`] returns core
 /// [`Statistics`] only.
 pub struct StatisticsContext {
@@ -440,9 +462,11 @@ impl StatisticsContext {
     ) -> Result<Arc<ExtendedStatistics>> {
         let (statistics, extensions) =
             self.compute_base(plan, retained_plan, args, true)?;
+        let extensions = extensions.unwrap_or_default();
         Ok(Arc::new(ExtendedStatistics::new_with_extensions(
             statistics,
-            extensions.unwrap_or_default(),
+            extensions.node,
+            extensions.columns,
         )))
     }
 
@@ -450,11 +474,12 @@ impl StatisticsContext {
     /// first and consulting the provider chain before the operator's built-in
     /// [`ExecutionPlan::statistics_from_inputs`].
     ///
-    /// Also returns the extensions a provider attached to this node, so callers
+    /// Also returns the extensions a provider attached to this node, or the
+    /// column extensions a built-in node carried from its child, so callers
     /// never need to read the node's own extensions back out of the cache.
     /// Extensions are still recorded in the cache so parents can consume them.
-    /// A freshly computed provider result always returns its extensions (they
-    /// are moved, not cloned); on a cache hit they are cloned out of the cache
+    /// A freshly computed result always returns its extensions; on a cache hit
+    /// they are cloned out of the cache
     /// only when `read_cached_extensions` is set, so child lookups that discard
     /// them pay nothing.
     ///
@@ -466,7 +491,7 @@ impl StatisticsContext {
         retained_plan: Option<&Arc<dyn ExecutionPlan>>,
         args: &StatisticsArgs,
         read_cached_extensions: bool,
-    ) -> Result<(Arc<Statistics>, Option<Extensions>)> {
+    ) -> Result<(Arc<Statistics>, Option<NodeExtensions>)> {
         // The context's registry applies to every node in the walk. Entry
         // points often pass bare `StatisticsArgs::new()`.
         let stamped;
@@ -521,7 +546,13 @@ impl StatisticsContext {
                     let statistics =
                         plan.statistics_from_inputs(&child_statistics, args)?;
                     validate_column_statistics(plan, &statistics, None)?;
-                    (statistics, None)
+                    let extensions = self
+                        .forward_column_extensions(plan, &children, &requests, partition);
+                    if let (Some(owner), Some(extensions)) = (retained_plan, &extensions)
+                    {
+                        self.store_extensions(owner, partition, extensions.clone());
+                    }
+                    (statistics, extensions)
                 }
             };
         if let Some(owner) = retained_plan {
@@ -613,7 +644,7 @@ impl StatisticsContext {
         retained_plan: Option<&Arc<dyn ExecutionPlan>>,
         children: &[&Arc<dyn ExecutionPlan>],
         args: &StatisticsArgs,
-    ) -> Result<Option<(Arc<Statistics>, Option<Extensions>)>> {
+    ) -> Result<Option<(Arc<Statistics>, Option<NodeExtensions>)>> {
         let providers = self.registry.providers();
         if providers.is_empty() {
             return Ok(None);
@@ -647,8 +678,10 @@ impl StatisticsContext {
             if let StatisticsResult::Computed(computed) =
                 provider.compute_statistics_with_args(plan, &child_extended, args)?
             {
-                let (statistics, extensions) = computed.into_parts();
+                let (statistics, node, columns) = computed.into_parts();
                 validate_column_statistics(plan, &statistics, Some(provider.as_ref()))?;
+                validate_column_extensions(plan, &columns, provider.as_ref())?;
+                let extensions = NodeExtensions { node, columns };
                 let extensions = if extensions.is_empty() {
                     None
                 } else {
@@ -661,6 +694,58 @@ impl StatisticsContext {
             }
         }
         Ok(None)
+    }
+
+    /// Carries the child's column extensions through a built-in operator that
+    /// moves values without changing them or the rows: a projection keeps them
+    /// on each output column that is an input column, and a repartition (for
+    /// the whole output), coalesce or sort without a limit keeps them on the
+    /// same column. Any other built-in operator drops them, since an extension
+    /// of unknown type need not stay valid when rows change.
+    fn forward_column_extensions(
+        &self,
+        plan: &dyn ExecutionPlan,
+        children: &[&Arc<dyn ExecutionPlan>],
+        requests: &[ChildStats],
+        partition: Option<usize>,
+    ) -> Option<NodeExtensions> {
+        // Only providers create extensions, so with an empty registry the
+        // extension cache is never touched.
+        if self.registry.providers().is_empty() {
+            return None;
+        }
+        let ([child], [ChildStats::At(child_partition)]) = (children, requests) else {
+            return None;
+        };
+        let child_columns = self
+            .cached_extensions(child.as_ref(), *child_partition)?
+            .columns;
+        let columns: HashMap<usize, Extensions> =
+            if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+                projection
+                    .projection_expr()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(output, projected)| {
+                        let column = projected.expr.downcast_ref::<Column>()?;
+                        let extensions = child_columns.get(&column.index())?;
+                        Some((output, extensions.clone()))
+                    })
+                    .collect()
+            } else if plan.fetch().is_none()
+                && (plan.downcast_ref::<CoalescePartitionsExec>().is_some()
+                    || plan.downcast_ref::<SortExec>().is_some()
+                    || (partition.is_none()
+                        && plan.downcast_ref::<RepartitionExec>().is_some()))
+            {
+                child_columns
+            } else {
+                return None;
+            };
+        (!columns.is_empty()).then(|| NodeExtensions {
+            node: Extensions::default(),
+            columns,
+        })
     }
 
     /// Pairs each child's core statistics with any extensions cached for it,
@@ -684,7 +769,8 @@ impl StatisticsContext {
                 match extensions {
                     Some(extensions) => ExtendedStatistics::new_with_extensions(
                         Arc::clone(statistics),
-                        extensions,
+                        extensions.node,
+                        extensions.columns,
                     ),
                     None => ExtendedStatistics::new_arc(Arc::clone(statistics)),
                 }
@@ -739,7 +825,7 @@ impl StatisticsContext {
         &self,
         plan: &dyn ExecutionPlan,
         partition: Option<usize>,
-    ) -> Option<Extensions> {
+    ) -> Option<NodeExtensions> {
         self.cache
             .lock()
             .extensions
@@ -751,7 +837,7 @@ impl StatisticsContext {
         &self,
         owner: &Arc<dyn ExecutionPlan>,
         partition: Option<usize>,
-        extensions: Extensions,
+        extensions: NodeExtensions,
     ) {
         Self::store_cache_entry(
             &mut self.cache.lock().extensions,
@@ -785,15 +871,34 @@ fn validate_column_statistics(
     }
 }
 
+/// Returns an error if a provider attached a column extension to a column index
+/// that `plan`'s schema does not have.
+fn validate_column_extensions(
+    plan: &dyn ExecutionPlan,
+    column_extensions: &HashMap<usize, Extensions>,
+    provider: &dyn StatisticsProvider,
+) -> Result<()> {
+    let fields = plan.schema().fields().len();
+    match column_extensions.keys().find(|&&column| column >= fields) {
+        Some(column) => internal_err!(
+            "Statistics provider {provider:?} attached an extension to column {column} of {}, which has {fields} columns",
+            plan.name()
+        ),
+        None => Ok(()),
+    }
+}
+
 #[cfg(all(test, feature = "test_utils"))]
 mod tests {
     use super::*;
-    use crate::coalesce_partitions::CoalescePartitionsExec;
+    use crate::filter::FilterExec;
     use crate::operator_statistics::StatisticsProvider;
     use crate::test::exec::StatisticsExec;
     use crate::union::UnionExec;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{ColumnStatistics, stats::Precision};
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{BinaryExpr, col, lit};
 
     /// Overall-only provider: sets a fixed row count for any node.
     #[derive(Debug)]
@@ -1118,7 +1223,7 @@ mod tests {
         let (_, extensions) = ctx
             .compute_base(leaf.as_ref(), Some(&leaf), &args, false)
             .unwrap();
-        assert_eq!(extensions.unwrap().get::<Tag>(), Some(&Tag(7)));
+        assert_eq!(extensions.unwrap().node.get::<Tag>(), Some(&Tag(7)));
         assert!(
             ctx.cache
                 .lock()
@@ -1134,7 +1239,7 @@ mod tests {
         let (_, extensions) = ctx
             .compute_base(leaf.as_ref(), Some(&leaf), &args, true)
             .unwrap();
-        assert_eq!(extensions.unwrap().get::<Tag>(), Some(&Tag(7)));
+        assert_eq!(extensions.unwrap().node.get::<Tag>(), Some(&Tag(7)));
     }
 
     #[test]
@@ -1154,6 +1259,162 @@ mod tests {
             .unwrap();
         assert_eq!(parent_extended.get_extension::<Tag>(), None);
         assert_eq!(parent_extended.base().num_rows, Precision::Exact(100));
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct ColumnTag(u32);
+
+    /// Leaf provider: sets a row count and attaches a `ColumnTag` extension to
+    /// output column `column`.
+    #[derive(Debug)]
+    struct ColumnTagLeafProvider {
+        rows: usize,
+        column: usize,
+        tag: u32,
+    }
+    impl StatisticsProvider for ColumnTagLeafProvider {
+        fn compute_statistics(
+            &self,
+            plan: &dyn ExecutionPlan,
+            child_stats: &[ExtendedStatistics],
+        ) -> Result<StatisticsResult> {
+            if !child_stats.is_empty() {
+                return Ok(StatisticsResult::Delegate);
+            }
+            let mut stats = Statistics::new_unknown(&plan.schema());
+            stats.num_rows = Precision::Exact(self.rows);
+            let mut extended = ExtendedStatistics::new(stats);
+            extended.set_column_extension(self.column, ColumnTag(self.tag));
+            Ok(StatisticsResult::Computed(extended))
+        }
+    }
+
+    /// Non-leaf provider: passes the first child's `ExtendedStatistics` through
+    /// unchanged, so a column extension attached below it reaches this node
+    /// only if the walk carries it there.
+    #[derive(Debug)]
+    struct ColumnTagPassthroughProvider;
+    impl StatisticsProvider for ColumnTagPassthroughProvider {
+        fn compute_statistics(
+            &self,
+            _plan: &dyn ExecutionPlan,
+            child_stats: &[ExtendedStatistics],
+        ) -> Result<StatisticsResult> {
+            let Some(first) = child_stats.first() else {
+                return Ok(StatisticsResult::Delegate);
+            };
+            Ok(StatisticsResult::Computed(first.clone()))
+        }
+    }
+
+    // A built-in projection, which here removes `a`, inserts a computed column
+    // and repeats `b`, carries a column extension to every output column that
+    // holds the same values, and so does a coalesce. A filter, which removes
+    // rows, drops it.
+    #[test]
+    fn column_extension_follows_its_column_through_value_preserving_operators()
+    -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&schema),
+            schema.clone(),
+        ));
+        let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                (col("b", &schema)?, "b".to_string()),
+                (
+                    Arc::new(BinaryExpr::new(
+                        col("a", &schema)?,
+                        Operator::Plus,
+                        lit(1i32),
+                    )),
+                    "c".to_string(),
+                ),
+                (col("b", &schema)?, "b2".to_string()),
+            ],
+            leaf,
+        )?);
+        let coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&projection)));
+        let ctx = ctx_with(Arc::new(ColumnTagLeafProvider {
+            rows: 100,
+            column: 1,
+            tag: 7,
+        }));
+
+        let out = ctx.compute_extended(coalesce.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(
+            out.get_column_extension::<ColumnTag>(0),
+            Some(&ColumnTag(7))
+        );
+        assert_eq!(out.get_column_extension::<ColumnTag>(1), None);
+        assert_eq!(
+            out.get_column_extension::<ColumnTag>(2),
+            Some(&ColumnTag(7))
+        );
+
+        let predicate = Arc::new(BinaryExpr::new(
+            col("b", &projection.schema())?,
+            Operator::Gt,
+            lit(0i32),
+        ));
+        let filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, coalesce)?);
+        let out = ctx.compute_extended(filter.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(out.get_column_extension::<ColumnTag>(0), None);
+        Ok(())
+    }
+
+    // A provider-handled parent receives the column extension published at the
+    // leaf, and keeps it when it returns it.
+    #[test]
+    fn column_extension_reaches_provider_parent() -> Result<()> {
+        let leaf = make_stats_leaf(100);
+        let parent: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("a", &leaf.schema())?,
+                Operator::Gt,
+                lit(0i32),
+            )),
+            leaf,
+        )?);
+        let ctx = StatisticsContext::new_with_registry(
+            StatisticsRegistry::with_providers(vec![
+                Arc::new(ColumnTagLeafProvider {
+                    rows: 100,
+                    column: 0,
+                    tag: 9,
+                }),
+                Arc::new(ColumnTagPassthroughProvider),
+            ]),
+        );
+        let out = ctx.compute_extended(parent.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(
+            out.get_column_extension::<ColumnTag>(0),
+            Some(&ColumnTag(9))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn column_extension_out_of_schema_is_an_error() {
+        let leaf = make_stats_leaf(100);
+        let ctx = ctx_with(Arc::new(ColumnTagLeafProvider {
+            rows: 100,
+            column: 1,
+            tag: 9,
+        }));
+        let err = ctx
+            .compute(leaf.as_ref(), &StatisticsArgs::new())
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("attached an extension to column 1"),
+            "{err}"
+        );
     }
 
     #[test]

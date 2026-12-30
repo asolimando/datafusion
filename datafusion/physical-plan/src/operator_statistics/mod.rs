@@ -90,6 +90,7 @@
 //!
 //! [`StatisticsContext::compute_extended`]: crate::statistics::StatisticsContext::compute_extended
 
+use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::sync::Arc;
 
@@ -120,8 +121,9 @@ pub use datafusion_physical_expr_common::synopsis::ExprSynopsis;
 
 /// Statistics with support for custom extensions.
 ///
-/// Wraps the standard [`Statistics`] and adds a type-erased extension map
-/// for custom statistics like histograms, sketches, or domain-specific metadata.
+/// Wraps the standard [`Statistics`] and adds type-erased extension maps for
+/// custom statistics like histograms, sketches, or domain-specific metadata:
+/// one for the node as a whole, and one per output column.
 ///
 /// # Example
 ///
@@ -150,8 +152,10 @@ pub use datafusion_physical_expr_common::synopsis::ExprSynopsis;
 pub struct ExtendedStatistics {
     /// Standard statistics (num_rows, byte_size, column stats)
     base: Arc<Statistics>,
-    /// Type-erased extensions for custom statistics
+    /// Type-erased extensions for custom statistics, scoped to the node as a whole
     extensions: Extensions,
+    /// Type-erased extensions scoped to one output column, keyed by column index
+    column_extensions: HashMap<usize, Extensions>,
 }
 
 impl ExtendedStatistics {
@@ -160,6 +164,7 @@ impl ExtendedStatistics {
         Self {
             base: Arc::new(base),
             extensions: Extensions::new(),
+            column_extensions: HashMap::new(),
         }
     }
 
@@ -168,6 +173,7 @@ impl ExtendedStatistics {
         Self {
             base,
             extensions: Extensions::new(),
+            column_extensions: HashMap::new(),
         }
     }
 
@@ -201,17 +207,54 @@ impl ExtendedStatistics {
         self.extensions.merge(&other.extensions);
     }
 
-    /// Create from base statistics plus an existing extension map.
+    /// Get a reference to a custom statistics extension attached to one output
+    /// column by type.
+    pub fn get_column_extension<T: 'static + Send + Sync>(
+        &self,
+        column: usize,
+    ) -> Option<&T> {
+        self.column_extensions.get(&column)?.get::<T>()
+    }
+
+    /// Set a custom statistics extension for one output column.
+    pub fn set_column_extension<T: 'static + Send + Sync>(
+        &mut self,
+        column: usize,
+        value: T,
+    ) {
+        self.column_extensions
+            .entry(column)
+            .or_default()
+            .insert(value);
+    }
+
+    /// Check if an extension of the given type exists for one output column.
+    pub fn has_column_extension<T: 'static + Send + Sync>(&self, column: usize) -> bool {
+        self.column_extensions
+            .get(&column)
+            .is_some_and(|extensions| extensions.contains::<T>())
+    }
+
+    /// Create from base statistics plus existing node-level and column-level
+    /// extension maps.
     pub(crate) fn new_with_extensions(
         base: Arc<Statistics>,
         extensions: Extensions,
+        column_extensions: HashMap<usize, Extensions>,
     ) -> Self {
-        Self { base, extensions }
+        Self {
+            base,
+            extensions,
+            column_extensions,
+        }
     }
 
-    /// Splits into the base statistics and the extension map without cloning.
-    pub(crate) fn into_parts(self) -> (Arc<Statistics>, Extensions) {
-        (self.base, self.extensions)
+    /// Splits into the base statistics, the node-level extension map and the
+    /// column-level extension map without cloning.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (Arc<Statistics>, Extensions, HashMap<usize, Extensions>) {
+        (self.base, self.extensions, self.column_extensions)
     }
 }
 

@@ -10,7 +10,7 @@
 //!
 //! ## Usage
 //! ```bash
-//! cargo run --example statistics -- [all|join_reorder|aggregate_synopsis_ndv]
+//! cargo run --example statistics -- [all|join_reorder|aggregate_synopsis_ndv|join_sketch_synopsis]
 //! ```
 //!
 //! Each subcommand runs a corresponding example:
@@ -21,9 +21,13 @@
 //!
 //! - `aggregate_synopsis_ndv`
 //!   (file: aggregate_synopsis_ndv.rs, desc: Estimate GROUP BY date_trunc(...) cardinality from an expression-level provider, in one-stage and two-phase plans)
+//!
+//! - `join_sketch_synopsis`
+//!   (file: join_sketch_synopsis.rs, desc: Carry a set-backed sketch through the join key synopsis to correct a join row estimate an NDV formula gets wrong)
 
 mod aggregate_synopsis_ndv;
 mod join_reorder;
+mod join_sketch_synopsis;
 
 use datafusion::error::{DataFusionError, Result};
 use strum::{IntoEnumIterator, VariantNames};
@@ -35,6 +39,7 @@ enum ExampleKind {
     All,
     JoinReorder,
     AggregateSynopsisNdv,
+    JoinSketchSynopsis,
 }
 
 impl ExampleKind {
@@ -56,6 +61,9 @@ impl ExampleKind {
             ExampleKind::JoinReorder => join_reorder::join_reorder().await,
             ExampleKind::AggregateSynopsisNdv => {
                 aggregate_synopsis_ndv::aggregate_synopsis_ndv().await
+            }
+            ExampleKind::JoinSketchSynopsis => {
+                join_sketch_synopsis::join_sketch_synopsis().await
             }
         }
     }
